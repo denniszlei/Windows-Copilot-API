@@ -12,6 +12,11 @@ MODEL_NAME = "copilot"
 COPILOT_TIER = os.environ.get("COPILOT_TIER", "premium")
 COPILOT_LOCALE = os.environ.get("COPILOT_LOCALE", "en-us")
 
+# Optional API key clients must present on /v1/* endpoints, as
+# 'Authorization: Bearer <key>' or 'x-api-key: <key>'. Empty/unset accepts any
+# (or no) key — local-only convenience; set it before exposing the server.
+API_KEY = (os.environ.get("API_KEY") or os.environ.get("COPILOT_API_KEY") or "").strip()
+
 # Self-imposed rate limit (Copilot publishes none). Tune to whatever ceiling the
 # probe in tests/ratelimit.py shows your account tolerates.
 #   RATE_LIMIT_RPM   requests/minute the bridge will accept; 0 disables limiting.

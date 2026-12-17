@@ -1,16 +1,17 @@
 """FastAPI app wiring Copilot onto the OpenAI Chat Completions API."""
 
+import hmac
 import threading
 import time
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from copilot import CopilotClient
 from copilot.driver import ClearanceRequired
 from copilot.protocol import MODEL_TONES, resolve_tone
 
-from .config import COPILOT_LOCALE, COPILOT_TIER, MODEL_NAME, RATE_LIMIT_BURST, RATE_LIMIT_RPM
+from .config import API_KEY, COPILOT_LOCALE, COPILOT_TIER, MODEL_NAME, RATE_LIMIT_BURST, RATE_LIMIT_RPM
 from .openai_format import (
     completion_response,
     new_id,
@@ -35,6 +36,36 @@ _CLEARANCE_HELP = (
 # Self-imposed rate limit on top of the concurrency lock below: this caps
 # requests-per-minute, the lock caps requests-in-flight. See server/ratelimit.py.
 _rate_limiter = TokenBucket(RATE_LIMIT_RPM, RATE_LIMIT_BURST)
+
+
+def _presented_api_key(request: Request) -> str:
+    auth = request.headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return request.headers.get("x-api-key", "").strip()
+
+
+def _check_api_key(request: Request):
+    """401 response when API_KEY is configured and the presented key is wrong.
+
+    Returns None (allow) when no API key is configured or the presented key
+    matches, comparing in constant time.
+    """
+    if not API_KEY:
+        return None
+    if hmac.compare_digest(_presented_api_key(request), API_KEY):
+        return None
+    return JSONResponse(
+        status_code=401,
+        content={"error": {
+            "message": (
+                "Incorrect API key provided. Send the server's API_KEY as "
+                "'Authorization: Bearer <key>' (or the x-api-key header)."
+            ),
+            "type": "invalid_request_error",
+            "code": "invalid_api_key",
+        }},
+    )
 
 
 def _rate_limited_response():
@@ -100,7 +131,10 @@ def _stream(prompt: str, model: str, conversation_id=None, tone: str = "Magic", 
 
 
 @app.get("/v1/models")
-def list_models():
+def list_models(request: Request):
+    unauthorized = _check_api_key(request)
+    if unauthorized is not None:
+        return unauthorized
     return {
         "object": "list",
         "data": [
@@ -111,7 +145,10 @@ def list_models():
 
 
 @app.post("/v1/chat/completions")
-def chat_completions(req: ChatCompletionRequest):
+def chat_completions(req: ChatCompletionRequest, request: Request):
+    unauthorized = _check_api_key(request)
+    if unauthorized is not None:
+        return unauthorized
     if req.conversation_id:
         # Stateful continuation: the thread already holds earlier turns, so
         # send only the latest user message (and any images attached to it).

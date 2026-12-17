@@ -134,7 +134,13 @@ curl.exe http://localhost:8000/v1/chat/completions \
 ```
 
 Endpoints: `POST /v1/chat/completions` (streaming supported),
-`GET /v1/models`. The API key is accepted but ignored (any value works).
+`GET /v1/models`.
+
+**Authentication:** set the `API_KEY` environment variable on the server and
+clients must send it as `Authorization: Bearer <key>` (the `x-api-key` header
+is also accepted) — mismatched or missing keys get an OpenAI-shaped `401`.
+When `API_KEY` is unset, any/no key is accepted, which is convenient locally
+but means **don't expose the port** in that state.
 
 **Stateful continuation over the API:** responses include a top-level
 `conversation_id` (also on the final streaming chunk). Pass it back as
@@ -211,6 +217,7 @@ rotation: afterwards, re-sync `token.json` to wherever else you use it.
 
 | Env var | Default | Meaning |
 |---|---|---|
+| `API_KEY` | unset | If set, `/v1/*` requires this key (`Authorization: Bearer …` or `x-api-key`); unset accepts any key |
 | `COPILOT_TIER` | `premium` | `premium` \| `free` \| `paid_consumer` (see `copilot/protocol.py`) |
 | `COPILOT_LOCALE` | `en-us` | Locale sent with each message (e.g. `zh-cn`) |
 | `COPILOT_BROWSER_CHANNEL` | unset | `msedge` / `chrome` to reuse a system browser for login |
