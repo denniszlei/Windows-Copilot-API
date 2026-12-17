@@ -2,8 +2,15 @@
 
 import os
 
-# The single model id this bridge advertises (Copilot has no model selector).
+# Default model id when a request does not name one (alias of Auto/Magic).
+# Named models (auto/quick/think-deeper/mai-flash/gpt-6.2/gpt-6.2-sol) map to
+# wire tones in copilot.protocol.MODEL_TONES.
 MODEL_NAME = "copilot"
+
+# Consumer tier sent on the chat socket: 'premium' (Microsoft 365 Premium),
+# 'free', or 'paid_consumer'. See copilot.protocol.hub_params.
+COPILOT_TIER = os.environ.get("COPILOT_TIER", "premium")
+COPILOT_LOCALE = os.environ.get("COPILOT_LOCALE", "en-us")
 
 # Self-imposed rate limit (Copilot publishes none). Tune to whatever ceiling the
 # probe in tests/ratelimit.py shows your account tolerates.

@@ -99,6 +99,8 @@ class CopilotClient:
         max_age: int = AUTH_MAX_AGE,
         interactive_clear: bool = True,
         headless_clear: bool = False,
+        tier: str = "premium",
+        locale: str = "en-us",
     ):
         if anonymous:
             raise ValueError("copilot.com requires sign-in; anonymous chat isn't available.")
@@ -107,6 +109,8 @@ class CopilotClient:
         self._max_age = max_age
         self._interactive_clear = interactive_clear
         self._auth: Optional[dict] = None
+        self._tier = tier
+        self._locale = locale
 
     def stream(
         self,
@@ -140,6 +144,8 @@ class CopilotClient:
                 oid=auth["oid"],
                 **kwargs,
             )
+            kw.setdefault("tier", self._tier)
+            kw.setdefault("locale", self._locale)
             if conversation_id is None:
                 kw["return_conversation"] = True  # have the driver hand back its id
             else:

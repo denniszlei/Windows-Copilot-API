@@ -16,10 +16,28 @@ def main(argv) -> int:
         BrowserCopilot(headless=False).login()
         return 0
     if cmd == "ask":
-        prompt = " ".join(argv[1:]) or "Hello!"
+        # Optional flags before the prompt: --model <id> (see
+        # copilot.protocol.MODEL_TONES) and --tier premium|free|paid_consumer.
+        args = list(argv[1:])
+        model = None
+        tier = "premium"
+        rest = []
+        i = 0
+        while i < len(args):
+            if args[i] == "--model" and i + 1 < len(args):
+                model = args[i + 1]
+                i += 2
+            elif args[i] == "--tier" and i + 1 < len(args):
+                tier = args[i + 1]
+                i += 2
+            else:
+                rest.append(args[i])
+                i += 1
+        prompt = " ".join(rest) or "Hello!"
         from .client import CopilotClient
 
-        for chunk in CopilotClient().stream(prompt):
+        stream_kwargs = {"model": model} if model else {}
+        for chunk in CopilotClient(tier=tier).stream(prompt, **stream_kwargs):
             if isinstance(chunk, str):
                 print(chunk, end="", flush=True)
         print()

@@ -8,15 +8,16 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from copilot import CopilotClient
 from copilot.driver import ClearanceRequired
+from copilot.protocol import MODEL_TONES, resolve_tone
 
-from .config import MODEL_NAME, RATE_LIMIT_BURST, RATE_LIMIT_RPM
+from .config import COPILOT_LOCALE, COPILOT_TIER, MODEL_NAME, RATE_LIMIT_BURST, RATE_LIMIT_RPM
 from .openai_format import (
     completion_response,
     new_id,
     sse_event,
     stream_chunk,
 )
-from .prompt import messages_to_prompt
+from .prompt import continuation_prompt, extract_images, messages_to_prompt
 from .ratelimit import TokenBucket
 from .schemas import ChatCompletionRequest
 
@@ -24,7 +25,7 @@ app = FastAPI(title="Copilot OpenAI-compatible API", version="1.0.0")
 # Server must never pop a visible browser mid-request: chat and token refresh
 # are plain HTTP, and if the session is gone entirely the request fails with a
 # message to run `python -m copilot login` out of band.
-client = CopilotClient(interactive_clear=False)
+client = CopilotClient(interactive_clear=False, tier=COPILOT_TIER, locale=COPILOT_LOCALE)
 
 _CLEARANCE_HELP = (
     "Copilot asked for human verification before answering. Open copilot.com in "
@@ -63,7 +64,7 @@ def _rate_limited_response():
 _upstream_lock = threading.Lock()
 
 
-def _stream(prompt: str, model: str, conversation_id=None):
+def _stream(prompt: str, model: str, conversation_id=None, tone: str = "Magic", images=None):
     """Yield OpenAI ``chat.completion.chunk`` SSE events for ``prompt``.
 
     ``conversation_id`` continues an existing Copilot thread; ``None`` starts a
@@ -74,7 +75,8 @@ def _stream(prompt: str, model: str, conversation_id=None):
     try:
         with _upstream_lock:  # one upstream chat at a time (released on disconnect)
             yield sse_event(stream_chunk(cid, created, model, {"role": "assistant"}))
-            stream = client.stream(prompt, conversation_id=conversation_id)
+            stream = client.stream(
+                prompt, conversation_id=conversation_id, tone=tone, images=images or None)
             for piece in stream:
                 if isinstance(piece, str) and piece:
                     yield sse_event(stream_chunk(cid, created, model, {"content": piece}))
@@ -102,20 +104,30 @@ def list_models():
     return {
         "object": "list",
         "data": [
-            {"id": MODEL_NAME, "object": "model", "created": 0, "owned_by": "microsoft"}
+            {"id": model_id, "object": "model", "created": 0, "owned_by": "microsoft"}
+            for model_id in MODEL_TONES
         ],
     }
 
 
 @app.post("/v1/chat/completions")
 def chat_completions(req: ChatCompletionRequest):
-    prompt = messages_to_prompt(req.messages)
+    if req.conversation_id:
+        # Stateful continuation: the thread already holds earlier turns, so
+        # send only the latest user message (and any images attached to it).
+        prompt = continuation_prompt(req.messages)
+        last_user = [m for m in reversed(req.messages) if m.role == "user"][:1]
+        images = extract_images(last_user)
+    else:
+        prompt = messages_to_prompt(req.messages)
+        images = extract_images(req.messages)
     if not prompt.strip():
         return JSONResponse(
             status_code=400,
             content={"error": {"message": "no text content in messages", "type": "invalid_request_error"}},
         )
     model = req.model or MODEL_NAME
+    tone = resolve_tone(model)
 
     # Enforce the per-minute ceiling before touching the upstream lock, so excess
     # callers get a fast 429 instead of piling up behind the serialized queue.
@@ -125,12 +137,14 @@ def chat_completions(req: ChatCompletionRequest):
 
     if req.stream:
         return StreamingResponse(
-            _stream(prompt, model, req.conversation_id), media_type="text/event-stream"
+            _stream(prompt, model, req.conversation_id, tone=tone, images=images),
+            media_type="text/event-stream",
         )
 
     try:
         with _upstream_lock:  # serialize: one upstream chat at a time
-            reply = client.chat(prompt, conversation_id=req.conversation_id)
+            reply = client.chat(
+                prompt, conversation_id=req.conversation_id, tone=tone, images=images or None)
     except ClearanceRequired:
         return JSONResponse(
             status_code=503,

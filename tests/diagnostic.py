@@ -25,6 +25,7 @@ attach ``diagnostic_report.txt`` (not the raw capture).
 import argparse
 import io
 import json
+import os
 import platform
 import re
 import sys
@@ -197,10 +198,16 @@ def browser_capture(r: Report) -> None:
 
     try:
         with sync_playwright() as pw:
+            browser_kwargs = {}
+            if os.environ.get("COPILOT_BROWSER_PATH"):
+                browser_kwargs["executable_path"] = os.environ["COPILOT_BROWSER_PATH"]
+            elif os.environ.get("COPILOT_BROWSER_CHANNEL"):
+                browser_kwargs["channel"] = os.environ["COPILOT_BROWSER_CHANNEL"]
             ctx = pw.chromium.launch_persistent_context(
                 str(Path(DEFAULT_PROFILE_DIR).resolve()),
                 headless=False,
                 args=["--disable-blink-features=AutomationControlled"],
+                **browser_kwargs,
             )
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
 
@@ -223,6 +230,37 @@ def browser_capture(r: Report) -> None:
                 ws.on("close", lambda *a: write("[CLOSE]", ws.url))
 
             page.on("websocket", on_ws)
+
+            def on_upload_request(req) -> None:
+                # Summarize the image-upload POST (never the base64 payload or auth headers)
+                # so the consumer UploadFile field/header shape can be compared offline.
+                if "/m365Copilot/UploadFile" not in req.url:
+                    return
+                keep = {"x-scenario", "x-variants", "content-type", "origin", "referer"}
+                headers = {k: v for k, v in req.headers.items() if k.lower() in keep}
+                write("[UPLOAD-REQ]", f"{req.method} headers={headers}")
+                try:
+                    from urllib.parse import parse_qs
+
+                    fields = {}
+                    for k, vs in parse_qs(req.post_data or "").items():
+                        v = vs[0] if vs else ""
+                        fields[k] = f"<{len(v)} chars: {v[:40]}...>" if k == "FileBase64" else v
+                    write("[UPLOAD-DATA]", str(fields))
+                except Exception:
+                    pass
+
+            def on_upload_response(resp) -> None:
+                if "/m365Copilot/UploadFile" not in resp.url:
+                    return
+                try:
+                    body = resp.text()[:500]
+                except Exception:
+                    body = "<unreadable>"
+                write("[UPLOAD-RESP]", f"status={resp.status} {body}")
+
+            page.on("request", on_upload_request)
+            page.on("response", on_upload_response)
             page.goto(COPILOT_URL, wait_until="domcontentloaded")
 
             ticks = _CAPTURE_TICKS

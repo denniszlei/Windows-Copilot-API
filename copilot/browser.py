@@ -21,6 +21,7 @@ Recapture token shapes with ``tests/diagnostic.py`` if Microsoft changes them.
 from __future__ import annotations
 
 import json
+import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -111,6 +112,13 @@ class BrowserCopilot:
                 args=["--disable-blink-features=AutomationControlled"],
                 ignore_default_args=["--enable-automation"],
             )
+            # Optional system-browser reuse instead of Playwright's bundled
+            # Chromium: COPILOT_BROWSER_PATH=/path/to/msedge.exe wins over
+            # COPILOT_BROWSER_CHANNEL=msedge (or chrome). Unset = bundled.
+            if os.environ.get("COPILOT_BROWSER_PATH"):
+                launch_kwargs["executable_path"] = os.environ["COPILOT_BROWSER_PATH"]
+            elif os.environ.get("COPILOT_BROWSER_CHANNEL"):
+                launch_kwargs["channel"] = os.environ["COPILOT_BROWSER_CHANNEL"]
             if self.proxy:
                 launch_kwargs["proxy"] = self._parse_proxy(self.proxy)
             self._context = self._pw.chromium.launch_persistent_context(

@@ -23,7 +23,7 @@ protocol, recapture it and update this file.
 
 import json
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import List, Optional, Union
 
 CHATHUB_URL = "wss://substrate.office.com/m365Copilot/Chathub/{oid}@{tenant}"
@@ -41,15 +41,41 @@ CHAT_SCOPE = "https://substrate.office.com/sydney/v2/.default openid profile off
 TOKEN_ORIGIN = "https://copilot.com"  # SPA refresh tokens are only redeemable cross-origin
 
 # --- chat socket query string (besides the per-turn ids and token) ------------
-HUB_PARAMS = {
-    "source": '"officeweb"',
-    "product": "Office",
-    "agentHost": "Bizchat.FullScreen",
-    "licenseType": "Free",
-    "isEdu": "false",
-    "agent": "web",
-    "scenario": "OfficeWebFreeConsumerCopilot",
+# Tier -> (licenseType, scenario). Captured from the live web clients:
+#   free            : anonymous/free consumer session (original upstream capture)
+#   premium         : Microsoft 365 Premium (consumer) web client, Dec 2026 —
+#                     licenseType=Premium + OfficeWebPremiumConsumerCopilot.
+#                     The free pair is a dead route (canned apology) on a
+#                     Premium account.
+#   paid_consumer   : individual paid-traffic capture (OmniRoute #4042, Jun 2026)
+_TIER_PARAMS = {
+    "free": ("Free", "OfficeWebFreeConsumerCopilot"),
+    "premium": ("Premium", "OfficeWebPremiumConsumerCopilot"),
+    "paid_consumer": ("Starter", "OfficeWebPaidConsumerCopilot"),
 }
+DEFAULT_TIER = "premium"
+
+
+def hub_params(tier: str = DEFAULT_TIER) -> dict:
+    """Socket query params for a consumer tier ('premium' | 'free' | 'paid_consumer')."""
+    try:
+        license_type, scenario = _TIER_PARAMS[tier]
+    except KeyError:
+        raise ValueError(
+            f"unknown tier {tier!r}; expected one of {sorted(_TIER_PARAMS)}"
+        ) from None
+    return {
+        "source": '"officeweb"',
+        "product": "Office",
+        "agentHost": "Bizchat.FullScreen",
+        "licenseType": license_type,
+        "isEdu": "false",
+        "agent": "web",
+        "scenario": scenario,
+    }
+
+
+HUB_PARAMS = hub_params("free")
 
 # Feature flags the web client sends on the socket URL, replayed verbatim.
 VARIANTS = (
@@ -92,6 +118,7 @@ OPTIONS_SETS = [
     "enable_gg_gpt", "enable_inferred_memory_read", "cwc_table_context", "flux_v3_references",
     "flux_v3_references_entities", "flux_v3_references_ci", "add_filestore_filetype",
     "flux_v3_image_gen_enable_story", "rich_responses", "web_search_citations_answer_cards",
+    "writingblocks_email_provider", "pages_citations", "pages_citations_multiturn",
 ]
 
 ALLOWED_MESSAGE_TYPES = [
@@ -101,6 +128,8 @@ ALLOWED_MESSAGE_TYPES = [
     "HintInvocation", "MemoryUpdate", "EndOfRequest", "TriggerConfirmation", "ResumeInvokeAction",
     "ResumeUserInputRequest", "TriggerUserInputRequest", "EscapeHatch", "TriggerPluginAuth",
     "ResumePluginAuth", "SideBySide", "ReferencesListComplete", "SwitchRespondingEndpoint",
+    "BillingInfo", "CompleteExtension", "TriggerExtension", "PromotedCapabilities",
+    "NetworkInfo", "AdBlock",
 ]
 
 
@@ -128,10 +157,39 @@ def _location_info() -> dict:
     }
 
 
-def chat_frame(text: str, request_id: str, session_id: str, start_of_session: bool) -> dict:
+# Public model id -> wire tone, captured from the Premium consumer web client
+# (Dec 2026): Auto=Magic, Quick response=Chat, Think deeper=Reasoning,
+# MAI Flash=Mai_Auto, GPT-6.2=Gpt_62_Chat, GPT-6.2 Sol=Gpt_62_Sol_Reasoning.
+MODEL_TONES = {
+    "copilot": "Magic",
+    "auto": "Magic",
+    "quick": "Chat",
+    "think-deeper": "Reasoning",
+    "mai-flash": "Mai_Auto",
+    "gpt-6.2": "Gpt_62_Chat",
+    "gpt-6.2-sol": "Gpt_62_Sol_Reasoning",
+}
+
+
+def resolve_tone(model: Optional[str]) -> str:
+    """Map a public model id to its wire tone; unknown ids fall back to Auto."""
+    if not model:
+        return MODEL_TONES["auto"]
+    return MODEL_TONES.get(model.strip().lower(), MODEL_TONES["auto"])
+
+
+def chat_frame(
+    text: str,
+    request_id: str,
+    session_id: str,
+    start_of_session: bool,
+    tone: str = "Magic",
+    locale: str = "en-us",
+    message_annotations: Optional[list] = None,
+) -> dict:
     """The ``chat`` invocation the web client sends for one user message."""
     client_info = _client_info(session_id)
-    return {
+    frame = {
         "arguments": [{
             "source": "officeweb",
             "clientCorrelationId": request_id,
@@ -154,23 +212,77 @@ def chat_frame(text: str, request_id: str, session_id: str, start_of_session: bo
                 "entityAnnotationTypes": ["People", "File", "Event", "Email", "TeamsMessage"],
                 "requestId": request_id,
                 "locationInfo": _location_info(),
-                "locale": "en-us",
+                "locale": locale,
                 "messageType": "Chat",
                 "experienceType": "Default",
                 "adaptiveCards": [],
-                "clientPreferences": {"executionControls": {"web": {}, "work": {}}},
+                "clientPreferences": {
+                    "clientEligibleHarnessActions": {
+                        "CoWork": {
+                            "actionsEnabled": False,
+                            "actionType": "Nudge",
+                            "reason": "noCredits",
+                        }
+                    },
+                    "executionControls": {"web": {}, "work": {}},
+                },
                 "connectedFederatedConnections": ["dummyId"],
                 "clientInfo": client_info,
             },
+            "gpts": [{
+                "id": "cwc-as-gpt-scenario",
+                "source": "BuiltInAgents",
+                "clientOverrides": {
+                    "capabilities": [{"name": "WebSearch"}, {"name": "WorkSearch"}],
+                },
+            }],
             "plugins": [{"Id": "BingWebSearch", "Source": "BuiltIn"}],
             "isSbsSupported": True,
-            "tone": "Magic",
+            "tone": tone,
             "renderReferencesBehindEOS": True,
             "disconnectBehavior": "continue",
+            "adsPreferences": {
+                "requestAds": True,
+                "adCount": 2,
+                "supportedAdTypes": ["text", "product"],
+                "supportedBehaviors": ["expanded", "noAdVoice"],
+                "supportedAdExtensions": [
+                    "logo", "productRating", "badge", "callout", "freeShipping",
+                    "localInventory", "strikethroughPrice", "priceHighlight",
+                    "officialSite", "image", "siteLink", "promotion",
+                ],
+            },
         }],
         "invocationId": "0",
         "target": "chat",
         "type": 4,
+    }
+    if message_annotations:
+        frame["arguments"][0]["message"]["messageAnnotations"] = message_annotations
+    return frame
+
+
+def _iso_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def metrics_frame() -> dict:
+    """The ``Metrics`` record the web client sends in the same WebSocket payload
+    as the chat invocation. On the paid/premium routes the turn does not start
+    without it; timestamps are telemetry, so one instant suffices."""
+    now = _iso_now()
+    return {
+        "arguments": [{
+            "Timestamps": {
+                "ConnectionStart": now,
+                "ConnectionEstablished": now,
+                "UserInputStart": now,
+                "UserInputSubmit": now,
+                "RequestSent": now,
+            },
+        }],
+        "target": "Metrics",
+        "type": 1,
     }
 
 

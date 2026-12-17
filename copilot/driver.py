@@ -7,9 +7,11 @@ This is the low-level engine; most callers should use
 only used to sign in and, as a fallback, to mint a fresh token.
 """
 
+import base64
 import time
 import uuid
 from http.cookiejar import CookieJar
+from pathlib import Path
 from select import select
 from typing import Optional
 from urllib.parse import quote, urlencode
@@ -20,8 +22,9 @@ from curl_cffi.requests import CurlWsFlag, Session
 
 from .models import AbstractProvider, Conversation, ImageType
 from .protocol import (
-    CHATHUB_URL, HANDSHAKE, HUB_PARAMS, MSA_TENANT, PING, VARIANTS,
-    TurnParser, chat_frame, encode, split_records,
+    CHATHUB_URL, DEFAULT_TIER, HANDSHAKE, MSA_TENANT, PING, VARIANTS,
+    TurnParser, chat_frame, encode, hub_params, metrics_frame, resolve_tone,
+    split_records,
 )
 
 # curl_cffi's WebSocket.recv() loops on CURLE_AGAIN forever (select() then retry)
@@ -51,6 +54,96 @@ class Copilot(AbstractProvider):
     default_model = "Copilot"
     needs_auth = True  # copilot.com only chats when signed in
 
+    # -- image input ---------------------------------------------------------
+
+    _MIME_EXT = {
+        "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif",
+        "image/webp": "webp", "image/bmp": "bmp",
+    }
+
+    @classmethod
+    def _sniff_mime(cls, data: bytes):
+        if data[:8] == b"\x89PNG\r\n\x1a\n":
+            return "image/png"
+        if data[:3] == b"\xff\xd8\xff":
+            return "image/jpeg"
+        if data[:6] in (b"GIF87a", b"GIF89a"):
+            return "image/gif"
+        if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            return "image/webp"
+        if data[:2] == b"BM":
+            return "image/bmp"
+        return "image/png"
+
+    @classmethod
+    def _normalize_image(cls, item, session=None) -> dict:
+        """Coerce an image item (bytes / data URL / https URL / local path /
+        {'data'|'url': ..., 'mime': ..., 'filename': ...}) to raw bytes+mime."""
+        mime = None
+        filename = None
+        if isinstance(item, dict):
+            mime = item.get("mime") or item.get("media_type") or item.get("content_type")
+            filename = item.get("filename") or item.get("name")
+            inner = item.get("data") or item.get("bytes") or item.get("url") or item.get("image_url")
+            item = inner
+        if isinstance(item, (bytes, bytearray)):
+            data = bytes(item)
+        elif isinstance(item, str) and item.startswith("data:"):
+            header, _, encoded = item.partition(",")
+            mime = mime or header[5:].split(";")[0] or None
+            data = base64.b64decode(encoded)
+        elif isinstance(item, str) and item.lower().startswith(("http://", "https://")):
+            if session is None:
+                raise ValueError("fetching an image URL needs an HTTP session")
+            resp = session.get(item)
+            if resp.status_code != 200:
+                raise RuntimeError(f"image download failed: HTTP {resp.status_code}")
+            data = resp.content
+            ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip()
+            mime = mime or (ctype if ctype.startswith("image/") else None)
+            if not filename:
+                filename = Path(item.split("?")[0]).name or None
+        elif isinstance(item, str) and Path(item).is_file():
+            data = Path(item).read_bytes()
+            filename = filename or Path(item).name
+        else:
+            raise ValueError(f"unsupported image item: {type(item).__name__}")
+        mime = mime or cls._sniff_mime(data)
+        ext = cls._MIME_EXT.get(mime, "png")
+        return {"data": data, "mime": mime, "filename": filename or f"image.{ext}", "ext": ext}
+
+    @staticmethod
+    def _upload_image(session, access_token, conversation_id, img: dict, tier: str) -> str:
+        """Upload one image via the web client's UploadFile endpoint; return its docId."""
+        payload = [
+            ("scenario", "UploadImage"),
+            ("conversationId", conversation_id),
+            ("FileBase64", f"data:{img['mime']};base64,{base64.b64encode(img['data']).decode()}"),
+            ("optionsSets", "cwcgptvsan"),
+            ("optionsSets", "flux_v3_gptv_enable_upload_multi_image_in_turn_wo_ch"),
+        ]
+        resp = session.post(
+            "https://substrate.office.com/m365Copilot/UploadFile",
+            data=urlencode(payload),
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/x-www-form-urlencoded",
+                "X-Scenario": hub_params(tier)["scenario"],
+                "X-Variants": "feature.EnableImageSupportInUploadFile",
+                "Origin": "https://copilot.com",
+                "Referer": "https://copilot.com/chat",
+            },
+        )
+        if resp.status_code != 200:
+            raise RuntimeError(f"image upload failed: HTTP {resp.status_code}: {resp.text[:200]}")
+        body = resp.json()
+        doc_id = body.get("docId") or body.get("id")
+        if not doc_id and isinstance(body.get("data"), dict):
+            doc_id = body["data"].get("docId") or body["data"].get("id")
+        if not doc_id:
+            raise RuntimeError(f"image upload response has no docId: {str(body)[:200]}")
+        return doc_id
+
     def create_completion(
             self,
             prompt: str,
@@ -58,12 +151,17 @@ class Copilot(AbstractProvider):
             proxy: str = None,
             timeout: int = 900,
             image: ImageType = None,
+            images: list = None,
             conversation: Optional[Conversation] = None,
             conversation_id: str = None,
             return_conversation: bool = False,
             access_token: str = None,
             oid: str = None,
             tenant: str = MSA_TENANT,
+            tone: str = None,
+            model: str = None,
+            tier: str = DEFAULT_TIER,
+            locale: str = "en-us",
             **kwargs
         ):
         """Stream a Copilot reply to ``prompt``.
@@ -80,14 +178,18 @@ class Copilot(AbstractProvider):
           * neither — start a fresh one (the client picks its id). With
             ``return_conversation`` the new :class:`Conversation` is yielded first.
         """
+        image_items = []
         if image is not None:
-            raise NotImplementedError("Image input isn't supported on copilot.com yet.")
+            image_items.append(image)
+        if images:
+            image_items.extend(images)
         if conversation is not None:
             conversation_id = conversation.conversation_id
             access_token = access_token or conversation.access_token
         if not access_token or not oid:
             raise ValueError("A signed-in access_token and account oid are required "
                              "(see copilot.auth.load_auth).")
+        effective_tone = tone or resolve_tone(model)
 
         start_of_session = conversation_id is None
         if start_of_session:
@@ -105,13 +207,28 @@ class Copilot(AbstractProvider):
             "ConversationId": conversation_id,
             "access_token": access_token,
             "variants": VARIANTS,
-            **HUB_PARAMS,
+            **hub_params(tier),
         }
         websocket_url = (CHATHUB_URL.format(oid=oid, tenant=tenant) + "?"
                          + urlencode(query, quote_via=quote, safe=","))
 
         with Session(timeout=timeout, proxy=proxy, impersonate="chrome",
                      headers={"Origin": "https://copilot.com"}) as session:
+            annotations = []
+            for item in image_items:
+                img = self._normalize_image(item, session)
+                doc_id = self._upload_image(
+                    session, access_token, conversation_id, img, tier)
+                annotations.append({
+                    "id": doc_id,
+                    "messageAnnotationType": "ImageFile",
+                    "messageAnnotationMetadata": {
+                        "@type": "File",
+                        "annotationType": "File",
+                        "fileType": img["ext"],
+                        "fileName": img["filename"],
+                    },
+                })
             try:
                 wss = session.ws_connect(websocket_url)
             except CurlError as exc:
@@ -120,8 +237,17 @@ class Copilot(AbstractProvider):
                 raise
             wss.send(HANDSHAKE, CurlWsFlag.TEXT)
             wss.send(PING, CurlWsFlag.TEXT)
-            wss.send(encode(chat_frame(prompt, request_id, session_id, start_of_session)),
-                     CurlWsFlag.TEXT)
+            # The web client sends the Metrics record in the same WebSocket
+            # payload as the chat invocation; the paid/premium routes need it
+            # for the turn to start.
+            wss.send(
+                encode(chat_frame(
+                    prompt, request_id, session_id, start_of_session,
+                    tone=effective_tone, locale=locale,
+                    message_annotations=annotations or None,
+                )) + encode(metrics_frame()),
+                CurlWsFlag.TEXT,
+            )
             yield from self._read_stream(wss, timeout)
 
     def _read_stream(self, wss, timeout: int, idle_timeout: int = 90):

@@ -1,368 +1,249 @@
+# Windows Copilot API — with Microsoft 365 Premium support
 
+An **unofficial**, OpenAI-compatible bridge for the **consumer** Copilot web
+experience at [copilot.com](https://copilot.com) (formerly copilot.microsoft.com).
+It turns the chat in your own signed-in Microsoft account into a local
+OpenAI-format API — no OpenAI key, no per-token billing — for personal use.
 
-# Windows Copilot API: a free LLM API powered by Microsoft Copilot
+> Fork of [sums001/Windows-Copilot-API](https://github.com/sums001/Windows-Copilot-API)
+> adding Microsoft 365 **Premium** (consumer) tier support, explicit model
+> selection, image input, and stateful conversation continuation. All changes
+> were verified live against a Microsoft 365 Premium account (Dec 2026 protocol).
 
-![Windows Copilot API — a free, OpenAI-compatible API for your Microsoft Copilot account](assets/windows-copilot-api-banner.png)
+> **Unofficial project.** Not affiliated with or endorsed by Microsoft.
+> It automates the consumer Copilot web experience, which may conflict with
+> Microsoft's terms of service. Use it responsibly, within the free/premium
+> allowances of your own account, and at your own risk.
 
-**Using your own Microsoft Copilot account.** No API key, no credits, no paid plan: it turns the free chat at [copilot.com](https://copilot.com) (formerly copilot.microsoft.com) into an API you can call from code.
+## What's different in this fork
 
-You can use it in two ways:
+| Capability | Upstream | This fork |
+|---|---|---|
+| Account tier | Free consumer (`OfficeWebFreeConsumerCopilot`) | **Premium consumer** (`OfficeWebPremiumConsumerCopilot`, default) — the free route is a dead end (canned apology) on Premium accounts |
+| Model choice | Single `copilot` model (Auto) | `auto`, `quick`, `think-deeper`, `mai-flash`, `gpt-6.2`, `gpt-6.2-sol` |
+| Image input | Not supported | `image_url` parts (data URL / https) via the web client's `UploadFile` flow |
+| Multi-turn | Transcript flattened into each new conversation | Optional **stateful continuation**: pass back `conversation_id` and only the new turn is sent |
+| Browser for login | Playwright's bundled Chromium only | Optional reuse of a system Edge/Chrome via env vars (no download) |
+| Dec 2026 client frames | — | Matches the current web client: `gpts` scenario, `adsPreferences`, and a `Metrics` frame sent with each chat invocation |
 
-- 🐍 **As a Python library:** just call `client.chat("Hi")`. Supports streaming and multi-turn conversations.
-- 🔌 **As a local OpenAI-compatible API:** runs a server at `http://localhost:8000/v1` that speaks the OpenAI format, so the official `openai` SDK (and any OpenAI-compatible app) works as a drop-in, with `localhost` in place of OpenAI.
+## Model selection
 
-You sign in once in a browser with your Microsoft **or Google** account; your session is saved and refreshed automatically after that.
+The model picker in the Copilot web UI maps to wire "tones" as follows
+(captured from the Premium web client, verified live):
 
-> **Unofficial project.** Not affiliated with or endorsed by Microsoft. It automates the consumer Copilot web experience for personal use, so use it responsibly and within Microsoft's terms.
+| API model id | Wire tone | Meaning |
+|---|---|---|
+| `copilot` / `auto` | `Magic` | Copilot decides model + reasoning per prompt |
+| `quick` | `Chat` | Quick response |
+| `think-deeper` | `Reasoning` | Think deeper |
+| `mai-flash` | `Mai_Auto` | Microsoft's own MAI Flash model |
+| `gpt-6.2` | `Gpt_62_Chat` | GPT-6.2 (chat entry) |
+| `gpt-6.2-sol` | `Gpt_62_Sol_Reasoning` | GPT-6.2 Sol |
 
----
-
-## Table of contents
-
-- [Why use this?](#why-use-this)
-- [Requirements](#requirements)
-- [Setup (2 minutes)](#setup-2-minutes)
-- [Run with Docker (optional)](#run-with-docker-optional)
-- [Usage 1: In Python (no server)](#usage-1-in-python-no-server)
-- [Usage 2: As an OpenAI-compatible server](#usage-2-as-an-openai-compatible-server)
-- [Command line](#command-line)
-- [Concurrency & stress test](#concurrency--stress-test)
-- [Rate limiting](#rate-limiting)
-- [Project layout](#project-layout)
-- [Notes & limitations](#notes--limitations)
-- [Troubleshooting](#troubleshooting)
-- [Collaboration & support](#collaboration--support)
-- [License](#license)
-- [Star History](#star-history)
-
----
-
-## Why use this?
-
-- **Free:** uses your normal signed-in Copilot, no API billing.
-- **Drop-in OpenAI replacement:** point any OpenAI client at `localhost` and it just works.
-- **Works everywhere you're signed in:** the signed-in path works even in regions where *anonymous* Copilot is blocked (e.g. India).
-- **Streaming + conversations:** token-by-token output and multi-turn threads addressed by `conversation_id`.
-
----
+Unknown model ids fall back to Auto instead of erroring, so existing clients
+that send `model="copilot"` keep working.
 
 ## Requirements
 
-- **Python 3.9+**
-- A **Microsoft account** (the free one you use for Copilot is fine)
-- Works on Windows, macOS, and Linux
+- Python 3.9+
+- A **personal** Microsoft account (outlook.com/hotmail.com/live.com, or a
+  Gmail/Apple account used as a Microsoft account) signed in to copilot.com.
+  Work/school (Entra) accounts belong to the separate M365 Copilot service and
+  are **not** supported here — for those, see the enterprise proxies
+  (e.g. `cramt/m365-copilot-proxy`).
+- Windows, macOS, or Linux.
 
----
-
-## Setup (2 minutes)
+## Setup (local login)
 
 ```bash
-# 1. Clone the project
-git clone <your-repo-url>
+git clone https://github.com/denniszlei/Windows-Copilot-API.git
 cd Windows-Copilot-API
-```
-
-**2. Create and activate a virtual environment**
-
-On **macOS / Linux**:
-
-```bash
 python3 -m venv venv
-source venv/bin/activate
+source venv/bin/activate        # Windows: venv\Scripts\Activate.ps1
+pip install -r requirements.txt
 ```
 
-On **Windows** (PowerShell):
-
-```powershell
-python -m venv venv
-venv\Scripts\Activate.ps1
-```
-
-> On Windows you may need to allow script execution once: `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`. In `cmd.exe` activate with `venv\Scripts\activate.bat` instead.
-
-**3. Install dependencies and sign in**
+Pick **one** browser option for the one-time login:
 
 ```bash
-# Install dependencies
-pip install -r requirements.txt
-
-# Install the browser Playwright needs (one-time)
+# Option A: Playwright's bundled Chromium (one-time download)
 playwright install chromium
 
-# Sign in once: a browser opens, log into your Microsoft or Google account
+# Option B: reuse your installed Edge/Chrome instead (no download)
+#   PowerShell:  $env:COPILOT_BROWSER_CHANNEL = "msedge"
+#   bash:        export COPILOT_BROWSER_CHANNEL=msedge
+#   …or point at an exact binary: COPILOT_BROWSER_PATH=C:\path\to\msedge.exe
+```
+
+> Windows note: if launching the browser fails with
+> `EPERM … mkdtemp '…\AppData\Local\Temp\playwright-artifacts-…'`, your system
+> Temp dir is not writable by Python (ACLs/antivirus). Redirect it for the
+> session:
+> `mkdir .tmp -Force; $env:TEMP = "$PWD\.tmp"; $env:TMP = "$PWD\.tmp"`.
+
+Then sign in once (a browser window opens; it closes by itself):
+
+```bash
 python -m copilot login
 ```
 
-The browser **closes by itself** once sign-in is detected — you don't need to press Enter or close it manually. Choose **Yes** if Microsoft asks whether to stay signed in. The steps are logged to `session/login.log` if anything goes wrong. That's it: your token is saved under `session/` (git-ignored, never shared) and reused on every run. **After this, no browser is used:** chatting and token renewal are plain HTTP.
+This saves `session/token.json` (chat access token ~8h + refresh token + account
+id). Afterwards **no browser is needed**: chat and token renewal are plain HTTP.
 
-> 🛠️ **Run into trouble during setup or your first run?** Head to the [Troubleshooting](#troubleshooting) section; the bundled diagnostic writes a shareable report.
+## Usage
 
----
-
-## Run with Docker (optional)
-
-Prefer a container? You can run the OpenAI-compatible server in Docker once you've signed in.
-
-> **Sign in on the host first.** The login step above opens a *visible* browser, which can't run inside the headless container — so run `python -m copilot login` on your host to populate `session/`. The container mounts that folder and renews the chat token over plain HTTP. If the refresh token itself expires, re-run `python -m copilot login` on the host.
+### Command line
 
 ```bash
-docker compose up --build
-# -> Copilot OpenAI-compatible API on http://localhost:8000
+python -m copilot ask "Reply with exactly one word: pong"
+python -m copilot ask --model mai-flash "Summarize this in one sentence: …"
+python -m copilot ask --tier free "…"        # free-account routing instead of premium
 ```
 
-The [docker-compose.yml](docker-compose.yml) maps port `8000` and bind-mounts your `session/` so the login persists across restarts. Tune `RATE_LIMIT_RPM` / `RATE_LIMIT_BURST` there. To run without Compose, build and pass the same bindings by hand:
-
-```bash
-docker build -t windows-copilot-api .
-docker run --rm -p 8000:8000 -v "$(pwd)/session:/app/session" windows-copilot-api
-```
-
----
-
-## Usage 1: In Python (no server)
-
-The simplest way if your code is already Python.
+### Python library
 
 ```python
 from copilot import CopilotClient
 
-client = CopilotClient()                 # loads your signed-in session
+client = CopilotClient()  # premium tier by default; CopilotClient(tier="free") if needed
 
-# Get a full reply
-reply = client.chat("Say hello in one short sentence.")
-print(reply.text)
+r1 = client.chat("My favorite color is blue. Remember it.", model="gpt-6.2-sol")
+print(r1.text, r1.conversation_id)
 
-# Continue the SAME conversation — pass the id back
-reply2 = client.chat("And now in French?", reply.conversation_id)
-print(reply2.text)
+# Stateful continuation: send only the new question, keep the server thread
+r2 = client.chat("What did I say my favorite color is?", conversation_id=r1.conversation_id)
 
-# Stream the answer as it's typed
-for chunk in client.stream("Tell me a short joke"):
+# Image input (bytes, data URL, https URL, or local path in library use)
+r3 = client.chat("What color is the shape?", images=[open("img.png", "rb").read()],
+                 model="gpt-6.2-sol")
+for chunk in client.stream("Tell me a joke", model="quick"):
     print(chunk, end="", flush=True)
 ```
 
-`chat()` returns the full text plus a `conversation_id`; pass that id back to keep the thread going, or omit it to start fresh. `stream()` yields the reply piece by piece.
-
-👉 More: [examples/01_direct_chat.py](examples/01_direct_chat.py), [02_direct_conversation.py](examples/02_direct_conversation.py), [03_direct_stream.py](examples/03_direct_stream.py)
-
----
-
-## Usage 2: As an OpenAI-compatible server
-
-Start a local server that speaks the OpenAI API, so existing OpenAI tools and SDKs work unchanged.
+### OpenAI-compatible server
 
 ```bash
-python app.py
-# -> Copilot OpenAI-compatible API on http://127.0.0.1:8000
+python app.py     # -> http://127.0.0.1:8000/v1
 ```
-
-Then point any OpenAI client at it (the API key is required by the SDK but ignored):
-
-```python
-from openai import OpenAI
-
-client = OpenAI(base_url="http://localhost:8000/v1", api_key="unused")
-
-resp = client.chat.completions.create(
-    model="copilot",
-    messages=[{"role": "user", "content": "Hello!"}],
-)
-print(resp.choices[0].message.content)
-```
-
-Or call it with plain HTTP / `curl`:
 
 ```bash
-curl http://localhost:8000/v1/chat/completions \
+curl.exe http://localhost:8000/v1/models
+curl.exe http://localhost:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -d '{"messages": [{"role": "user", "content": "Hello!"}]}'
+  -d '{"model":"mai-flash","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-**Endpoints**
+Endpoints: `POST /v1/chat/completions` (streaming supported),
+`GET /v1/models`. The API key is accepted but ignored (any value works).
 
-| Method | Path | Description |
-| --- | --- | --- |
-| `POST` | `/v1/chat/completions` | Chat (supports `"stream": true` and an optional `"conversation_id"`) |
-| `GET`  | `/v1/models` | Lists the single `copilot` model |
+**Stateful continuation over the API:** responses include a top-level
+`conversation_id` (also on the final streaming chunk). Pass it back as
+`conversation_id` on the next request (e.g. via the SDK's `extra_body`) and
+only the latest user message is sent into that server-side thread. Without it,
+each request starts a fresh Copilot conversation with the full transcript
+flattened into one prompt — standard OpenAI clients behave this way by default.
 
-> Change the address with env vars: `HOST=0.0.0.0 PORT=8080 python app.py`, or run `uvicorn server.api:app --host 0.0.0.0 --port 8080`.
+**Image input over the API:** use standard `image_url` content parts with a
+`data:` URL or an `https://` URL:
 
-👉 More: [examples/04_server_http.py](examples/04_server_http.py), [05_server_stream.py](examples/05_server_stream.py), [06_server_openai_sdk.py](examples/06_server_openai_sdk.py)
-
----
-
-## Command line
-
-```bash
-python -m copilot login          # sign in and save the session
-python -m copilot ask "Hello!"   # quick one-shot question
+```json
+{"model": "gpt-6.2-sol", "messages": [{"role": "user", "content": [
+  {"type": "text", "text": "What color is the shape?"},
+  {"type": "image_url", "image_url": {"url": "data:image/png;base64,...."}}
+]}]}
 ```
 
----
+## Token lifecycle & headless deployment
 
-## How the session works
+`load_auth()` recovers in this order:
 
-Copilot moved from copilot.microsoft.com to **copilot.com**, which runs on the
-Microsoft 365 Copilot backend. The bridge talks to it directly over HTTP — a
-WebSocket to `substrate.office.com` (see [copilot/protocol.py](copilot/protocol.py)) —
-authenticated with your signed-in chat token:
+1. Cached access token, while fresh;
+2. **Plain-HTTP refresh** with the stored refresh token (no browser);
+3. Headless re-mint from the signed-in browser profile (`session/profile`);
+4. Interactive browser login (local use only; the server disables this).
 
-- **At sign-in:** `python -m copilot login` captures the chat token (valid ~8
-  hours) and a refresh token into `session/token.json`.
-- **When the token expires:** it's renewed over plain HTTP with the refresh
-  token, transparently, in well under a second.
-- **If the refresh token expires too:** the bridge re-mints it once from your
-  signed-in browser profile, headlessly; if that profile is signed out, run
-  `python -m copilot login` again. The **server** never opens a window: it
-  returns an error telling you to sign in.
+### Deploying on a headless server — `token.json` is enough (with two rules)
 
----
+Log in **locally** once, then copy **only** `session/token.json` to the server
+(keep it on a writable, persistent volume). The server then runs browser-free
+and self-renews: every refresh persists the new token pair back to
+`session/token.json`.
 
-## Concurrency & stress test
+1. **Single-writer rule.** Refresh tokens rotate: a successful refresh
+   supersedes the previous refresh token. Do not use the same token family from
+   two copies/places at once (e.g. don't keep refreshing locally from a second
+   copy) — the other copy's refresh will be rejected. After any local re-login,
+   stop the server, upload the fresh `token.json`, then restart it.
+2. **Make `token.json` durable.** If the deployed copy is lost (container
+   rebuilt without the volume), the rotated family is gone with it and you are
+   back to step "re-login locally".
 
-The server bridges a **single** signed-in Copilot account, and Copilot's chat
-socket doesn't tolerate concurrent conversations from one process. So the server
-**serializes** upstream calls: parallel HTTP requests queue behind a lock and run
-one at a time (see [server/api.py](server/api.py)). This is intentional, and it
-means throughput is sequential, not parallel.
+### When the refresh token dies — the fallback re-sign
 
-You can measure where it breaks with the included stress test, which fires a
-batch of simultaneous requests and **doubles the batch size every successful
-round** until the first error:
+If the refresh token is revoked/expired, the server cannot self-heal without a
+signed-in browser profile. Options, in order of preference:
 
-```bash
-# Start the server in one terminal
-python app.py
+1. **Re-login locally and re-upload `token.json`** — always works, works
+   cross-platform. This is the recommended recovery.
+2. **Ship the browser profile too** — copying `session/profile/` (plus
+   `session/session_cookies.json`) to the server lets the headless fallback
+   re-mint tokens automatically. This only works if the profile was created by
+   the **same OS/browser family** the server runs (e.g. a Linux Chromium
+   profile on a Linux server). A Windows Edge profile copied to a Linux
+   Chromium will not decrypt its cookies (DPAPI) — don't rely on it.
+3. **One-time login on the server itself** via VNC/display to create a native
+   profile there (then option 2 applies for the future).
 
-# Ramp concurrency in another (1 → 2 → 4 → 8 → …)
-python tests/stress.py
-python tests/stress.py --max 64 --timeout 120 --url http://localhost:8000
-```
+Docker: run the login on the host first, mount the host `session/` directory
+read-write into the container (`docker-compose.yml` does this), and let the
+container renew over HTTP. If the refresh token expires, repeat the host login
+and copy the fresh `token.json` in.
 
-**Sample run** (one signed-in account):
+### Verifying refresh works
 
-| Concurrency | Result | Wall time | Latency (min / median / max) |
-| --- | --- | --- | --- |
-| 1 | ✓ all ok | 3.7s | 3.7 / 3.7 / 3.7s |
-| 2 | ✓ all ok | 4.6s | 3.4 / 4.6 / 4.6s |
-| 4 | ✓ all ok | 8.3s | 3.7 / 6.7 / 8.3s |
-| 8 | ✗ 1 failed (`HTTP 502`) | 13.3s | 3.5 / 9.7 / 13.3s |
+`probe_refresh.py` forces the cached token to look expired so the HTTP refresh
+path must mint a new one, then chats with it. It prints only booleans/lengths
+(and writes a local `token.json.bak` backup — that file contains secrets; keep
+it local and delete it when done). Note the probe consumes one refresh
+rotation: afterwards, re-sync `token.json` to wherever else you use it.
 
-**Highest fully-successful concurrency: 4.** Wall time roughly doubles each round
-while *minimum* latency stays flat (~3.5s) — the signature of a serialized queue:
-one request runs immediately, the rest wait their turn. The failure at 8 is an
-upstream `502` (Copilot rejecting requests under load), not a server crash or
-timeout — so the exact break point is flaky and may vary between runs.
-
-> Takeaway: keep concurrent in-flight requests low (≈ 1–4). This is a personal
-> bridge, not a high-throughput gateway — and please don't hammer your account.
-
----
-
-## Rate limiting
-
-Concurrency (above) is *how many at once*; the **rate limit** is *how many per
-minute, sustained*. Microsoft publishes none for consumer Copilot, so the bridge
-enforces a self-imposed one with a [token bucket](server/ratelimit.py): it caps
-accepted requests per minute and returns a standard `429` + `Retry-After` when
-you exceed it. Two env vars tune it:
+## Configuration
 
 | Env var | Default | Meaning |
-| --- | --- | --- |
-| `RATE_LIMIT_RPM` | `12` | Requests/minute the bridge accepts. `0` disables the limit. |
-| `RATE_LIMIT_BURST` | `4` | How many requests may go back-to-back before pacing kicks in. |
-
-```bash
-RATE_LIMIT_RPM=20 RATE_LIMIT_BURST=5 python app.py   # raise it; 0 to disable
-```
-
-The default 12 rpm sits safely below the ~15 rpm where a single account starts
-seeing upstream `502`s. To find *your* ceiling, run the server with the limiter
-off (`RATE_LIMIT_RPM=0`) and push the probe until failures appear:
-
-```bash
-python tests/ratelimit.py --rpm 20 --minutes 3
-```
-
-**On the client side, use exponential backoff.** Both `429` (bridge limit) and
-the occasional `502` (Copilot upstream hiccup) are transient — retry with
-growing delays (e.g. 1s, 2s, 4s) and they almost always clear. The official
-`openai` SDK does this automatically and honours `Retry-After`; with plain HTTP,
-add a few retries yourself.
-
----
-
-## Project layout
-
-| Path | What it does |
-| --- | --- |
-| [copilot/](copilot/) | The core library: `CopilotClient`, auth + token refresh, browser sign-in, HTTP driver, protocol |
-| [server/](server/) | The FastAPI OpenAI-compatible server |
-| [examples/](examples/) | Runnable examples for every feature ([examples/README.md](examples/README.md)) |
-| [tests/](tests/) | Test scripts: the concurrency stress test ([tests/stress.py](tests/stress.py)) and the diagnostic & report tool ([tests/diagnostic.py](tests/diagnostic.py)) |
-| [app.py](app.py) | Starts the server |
-
----
+|---|---|---|
+| `COPILOT_TIER` | `premium` | `premium` \| `free` \| `paid_consumer` (see `copilot/protocol.py`) |
+| `COPILOT_LOCALE` | `en-us` | Locale sent with each message (e.g. `zh-cn`) |
+| `COPILOT_BROWSER_CHANNEL` | unset | `msedge` / `chrome` to reuse a system browser for login |
+| `COPILOT_BROWSER_PATH` | unset | Exact browser binary path (wins over the channel) |
+| `RATE_LIMIT_RPM` / `RATE_LIMIT_BURST` | `12` / `4` | Self-imposed request pacing (0 disables) |
+| `HOST` / `PORT` | `127.0.0.1` / `8000` | Server bind |
 
 ## Notes & limitations
 
-- **Sign in once, then reuse.** The cached token refreshes automatically over HTTP; you only re-sign-in if the session fully expires.
-- **Daily allowance.** The free copilot.com tier meters usage per day (the reply metadata shows a daily quota that resets at midnight UTC). Use it in moderation, and don't hammer it with automated bulk requests.
-- **Text only for now.** Image input isn't supported on the new copilot.com backend yet.
-- **One model.** Copilot has no model picker, so the server advertises a single model named `copilot`.
-- **Roughly GPT-4 class.** On GPQA Diamond (198 graduate-level questions, closed-book) it scores **40.9%**, which puts it in the GPT-4 family rather than the reasoning tier (o1/o3). Measured with [tests/gpqa_bench.py](tests/gpqa_bench.py).
-- **Your session is private.** Everything in `session/` (browser profile + tokens) stays on your machine and is git-ignored.
-
----
-
-## Troubleshooting
-
-If sign-in or requests fail, first re-run `python -m copilot login`. If that
-doesn't help, run the diagnostic — it writes a shareable report.
-
-```bash
-python tests/diagnostic.py                # browser capture + report
-python tests/diagnostic.py --report-only  # headless/VPS: report only, no browser
-```
-
-The default run opens a browser on the same `session/profile/` the bridge uses
-and asks you to send one short message; it captures the chat protocol to
-`session/ws_capture.log` (a clean turn shows `update` frames with
-`writeAtCursor` text, then a `"type":3` completion). That's what's needed to
-follow a protocol change on Microsoft's side.
-
-It also writes `session/diagnostic_report.txt` — environment, the *shape* of your
-session (token presence/length/expiry, never the values), a live chat probe, and
-redacted log tails. Access tokens, cookies, OAuth codes, and emails are redacted
-before anything is written, but your message and the reply appear as plain text,
-so skim it before attaching it to a GitHub issue.
-
----
-
-## Collaboration & support
-
-Need a hand getting this running? Open a [GitHub issue](../../issues) for bugs (for setup/auth problems, attach the redacted `diagnostic_report.txt` from `python tests/diagnostic.py`), start a [discussion](../../discussions) to share ideas, or send a pull request.
-
-And if you're working on something interesting, or looking for someone to build it, I'm always open to a chat. Feel free to reach out:
-
-- X: [@sums001](https://x.com/sums001)
-- Email: [devsum0101@gmail.com](mailto:devsum0101@gmail.com)
-- Discord: `sum_s_s`
-
----
+- **Unofficial.** Automating the consumer web client may violate Microsoft's
+  terms; accounts can be rate-limited. Personal bridge, not a gateway:
+  upstream calls are serialized (keep concurrency ~1–4), default pacing is
+  12 rpm, and the free/premium daily allowances of your account apply.
+- **One account per process.** `session/` holds a single login. Token files,
+  browser profiles, and cookies are secrets — never commit or share them
+  (`session/` is git-ignored).
+- **Images:** `image_url` parts with `data:`/`https://` URLs only (the server
+  never reads local paths on behalf of API callers). PDF/Office file parts are
+  not supported.
+- **No role channel:** system/developer messages are folded into the prompt
+  text, as upstream.
+- The Dec 2026 web-client frame shape (`gpts`, `adsPreferences`, `Metrics`
+  frame, current `variants`) is replicated in `copilot/protocol.py`. If
+  Microsoft changes the protocol, recapture with `python tests/diagnostic.py`
+  (it logs the chat socket and `UploadFile` requests, redacted) and update
+  that file.
+- Troubleshooting canned replies ("Sorry, I wasn't able to respond…"): that is
+  the server's dead-route response, not a crash. Check you are on the
+  `premium` tier with a Premium account (or `free` with a free account), and
+  that the `tone` you selected exists for your tier.
 
 ## License
 
-Released under the [MIT License](LICENSE). As this is an unofficial project, you remain responsible for complying with Microsoft's terms of service.
-
----
-
-## Star History
-
-<a href="https://www.star-history.com/?repos=sums001%2FWindows-Copilot-API&type=timeline&legend=top-left">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=sums001/Windows-Copilot-API&type=timeline&theme=dark&legend=top-left" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=sums001/Windows-Copilot-API&type=timeline&legend=top-left" />
-   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=sums001/Windows-Copilot-API&type=timeline&legend=top-left" />
- </picture>
-</a>
+MIT — see `LICENSE`. Based on
+[sums001/Windows-Copilot-API](https://github.com/sums001/Windows-Copilot-API);
+thanks to the upstream author for the original reverse-engineering.
